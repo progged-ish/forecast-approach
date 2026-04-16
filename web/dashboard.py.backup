@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""
+VILE Dashboard - Real-time monitoring of V.I.L.E. system
+"""
+
+import os
+import json
+import time
+import threading
+from datetime import datetime, timedelta
+from flask import Flask, render_template, jsonify, request
+import re
+
+app = Flask(__name__)
+
+# Configuration
+NAM_PATH = "/mnt/d/weather_data/nam_grib2/"
+LOG_PATH = "/home/progged-ish/logs/vile_daily.log"
+PROJECT_PATH = "/home/progged-ish/projects/forecast_approach"
+
+# Global status cache
+status_cache = {
+    'nam': {},
+    'agents': {},
+    'logs': [],
+    'last_updated': None
+}
+
+def update_nam_status():
+    """Update NAM download status"""
+    try:
+        if not os.path.exists(NAM_PATH):
+            status_cache['nam'] = {
+                'status': 'error',
+                'message': 'NAM directory not accessible'
+            }
+            return
+        
+        nam_files = [f for f in os.listdir(NAM_PATH) if f.endswith('.grib2')]
+        if not nam_files:
+            status_cache['nam'] = {
+                'status': 'no_files',
+                'message': 'No GRIB2 files found'
+            }
+            return
+        
+        # Get latest file
+        latest_file = max(nam_files, key=lambda f: os.path.getmtime(os.path.join(NAM_PATH, f)))
+        latest_path = os.path.join(NAM_PATH, latest_file)
+        stat = os.stat(latest_path)
+        
+        # Parse timestamp from filename
+        time_match = re.search(r'\.t(\d{2})z\.', latest_file)
+        forecast_hour = None
+        if time_match:
+            forecast_hour = int(time_match.group(1))
+        
+        download_time = datetime.fromtimestamp(stat.st_mtime)
+        age_minutes = (datetime.now() - download_time).total_seconds() / 60
+        
+        status_cache['nam'] = {
+            'status': 'success',
+            'latest_file': latest_file,
+            'download_time': download_time.isoformat(),
+            'file_size_mb': round(stat.st_size / (1024*1024), 2),
+            'forecast_hour': forecast_hour,
+            'age_minutes': round(age_minutes, 1),
+            'age_hours': round(age_minutes / 60, 1)
+        }
+    except Exception as e:
+        status_cache['nam'] = {
+            'status': 'error',
+            'message': str(e)
+        }
+
+def update_agent_status():
+    """Update VILE agent status"""
+    # Define agents and their threat types
+    agents_info = {
+        "MAUL": {"threat_type": "Tornado", "agent_class": "MAULAgent"},
+        "BLAST": {"threat_type": "Convective Wind", "agent_class": "BLASTAgent"},
+        "HAVOC": {"threat_type": "Non-Convective Wind", "agent_class": "HAVOCAgent"},
+        "BLIGHT": {"threat_type": "Heavy Snow", "agent_class": "BLIGHTAgent"},
+        "DROWN": {"threat_type": "Flash Flood", "agent_class": "DROWNAgent"},
+        "SMASH": {"threat_type": "Hail", "agent_class": "SMASHAgent"},
+        "GLAZE": {"threat_type": "Freezing Precip", "agent_class": "GLAZEAgent"}
+    }
+    
+    agent_status = {}
+    
+    # Try to get actual status from logs or recent runs
+    for agent_key, info in agents_info.items():
+        # Default status
+        agent_status[agent_key] = {
+            "threat_type": info["threat_type"],
+            "agent_class": info["agent_class"],
+            "last_run": None,
+            "status": "idle",
+            "confidence": 0.0,
+            "locations_processed": [],
+            "last_assessment": None
+        }
+        
+        # Try to extract info from logs if available
+        if os.path.exists(LOG_PATH):
+            try:
+                with open(LOG_PATH, 'r') as f:
+                    lines = f.readlines()
+                    # Look for recent entries related to this agent
+                    for line in reversed(lines[-50:]):  # Check last 50 lines
+                        if agent_key in line or info["agent_class"] in line:
+                            if "SUCCESS" in line or "success" in line.lower():
+                                agent_status[agent_key]["status"] = "success"
+                            elif "ERROR" in line or "error" in line.lower():
+                                agent_status[agent_key]["status"] = "error"
+                            elif "RUNNING" in line or "running" in line.lower():
+                                agent_status[agent_key]["status"] = "running"
+                            
+                            # Extract timestamp if possible
+                            timestamp_match = re.search(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})', line)
+                            if timestamp_match:
+                                agent_status[agent_key]["last_run"] = timestamp_match.group(1)
+                            break
+            except Exception:
+                pass  # Keep default status if log reading fails
+    
+    status_cache['agents'] = agent_status
+
+def update_logs():
+    """Update recent log entries"""
+    try:
+        if os.path.exists(LOG_PATH):
+            with open(LOG_PATH, 'r') as f:
+                lines = f.readlines()
+                # Get last 20 lines
+                status_cache['logs'] = [line.strip() for line in lines[-20:]]
+        else:
+            status_cache['logs'] = ["Log file not found: " + LOG_PATH]
+    except Exception as e:
+        status_cache['logs'] = [f"Error reading logs: {str(e)}"]
+
+def background_updater():
+    """Background thread to update status periodically"""
+    while True:
+        try:
+            update_nam_status()
+            update_agent_status()
+            update_logs()
+            status_cache['last_updated'] = datetime.now().isoformat()
+            time.sleep(10)  # Update every 10 seconds
+        except Exception as e:
+            print(f"Error in background updater: {e}")
+            time.sleep(30)  # Wait longer on error
+
+@app.route('/')
+def index():
+    """Main dashboard page"""
+    return render_template('dashboard.html')
+
+@app.route('/api/status')
+def api_status():
+    """API endpoint for status data"""
+    return jsonify({
+        'nam': status_cache.get('nam', {}),
+        'agents': status_cache.get('agents', {}),
+        'logs': status_cache.get('logs', []),
+        'last_updated': status_cache.get('last_updated')
+    })
+
+@app.route('/api/health')
+def health():
+    """Health check endpoint"""
+    return jsonify({'status': 'healthy', 'timestamp': datetime.now().isoformat()})
+
+if __name__ == '__main__':
+    # Start background updater thread
+    updater_thread = threading.Thread(target=background_updater, daemon=True)
+    updater_thread.start()
+    
+    # Run Flask app
+    print("Starting VILE Dashboard...")
+    print("Access at: http://localhost:5000")
+    app.run(host='0.0.0.0', port=5000, debug=False, threaded=True)
